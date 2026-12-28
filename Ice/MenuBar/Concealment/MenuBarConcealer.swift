@@ -11,6 +11,7 @@
 
 import Cocoa
 import Combine
+import ScreenCaptureKit
 
 // MARK: - MenuBarConcealer
 
@@ -31,8 +32,8 @@ import Combine
 ///   not Developer ID-signed (Ice itself when built ad-hoc) and a few system
 ///   items such as Focus and Control Center controls.
 /// - MenuBarAgent ignores clicks on its own items (clock, Wi-Fi, battery…)
-///   while anything is hidden. Such a click is held back, hiding is lifted
-///   for a moment, and the click is replayed.
+///   on some builds while anything is hidden. Observe clicks without
+///   blocking input and assist only when the system did not respond.
 @MainActor
 final class MenuBarConcealer {
     /// How much of the hidden content is revealed.
@@ -71,8 +72,17 @@ final class MenuBarConcealer {
     /// Counts updates, so one overtaken by a later one is skipped.
     private var updateGeneration = 0
 
-    /// Hiding stays lifted until then, so a replayed click reaches a system item.
-    private var suspendedUntil: ContinuousClock.Instant?
+    private var clickTask: Task<Void, Never>?
+    private var isReplayingClick = false
+    private var pendingUpdate = false
+
+    var isRestoring: Bool {
+        isReplayingClick || pendingUpdate
+    }
+
+    func finishPendingClicks() async {
+        await clickTask?.value
+    }
 
     /// Whether the last update ran with this backend in use.
     private var wasInUse = false
@@ -175,9 +185,10 @@ final class MenuBarConcealer {
         guard #available(macOS 27, *) else {
             return
         }
-        if let suspendedUntil, ContinuousClock.now < suspendedUntil {
+        if isReplayingClick {
             return
         }
+        pendingUpdate = true
         updateGeneration += 1
         let generation = updateGeneration
         let previous = applyTask
@@ -187,6 +198,9 @@ final class MenuBarConcealer {
                 return
             }
             await apply()
+            if generation == updateGeneration {
+                pendingUpdate = false
+            }
         }
     }
 
@@ -207,7 +221,7 @@ final class MenuBarConcealer {
         let state = revealState(appState)
         // Nothing hidden means every item and Ice's dividers are drawn: the
         // one moment the sections can be read from the bar.
-        if live == nil, state != .allRevealed {
+        if live == nil, !isReplayingClick, state != .allRevealed {
             await learnSections()
         }
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
@@ -232,7 +246,7 @@ final class MenuBarConcealer {
                 AssessmentAssertion.invalidate(old.token)
             }
             live = (token, concealed, allowed)
-            clickTap.enable()
+            clickTap?.enable()
             Logger.concealer.info("Hiding \(concealed.sorted())")
         } catch {
             Logger.concealer.error("Couldn't hide menu bar items: \(error)")
@@ -245,7 +259,9 @@ final class MenuBarConcealer {
             return
         }
         live = nil
-        clickTap.disable()
+        if !isReplayingClick {
+            clickTap?.disable()
+        }
         if #available(macOS 27, *) {
             AssessmentAssertion.invalidate(old.token)
         }
@@ -354,7 +370,7 @@ final class MenuBarConcealer {
     }
 
     /// The display whose menu bar strip holds a frame (AX coordinates).
-    private static func menuBarDisplay(containing frame: CGRect) -> CGDirectDisplayID? {
+    static func menuBarDisplay(containing frame: CGRect) -> CGDirectDisplayID? {
         guard frame.minX.isFinite, frame.minY.isFinite, frame.width.isFinite else {
             return nil
         }
@@ -375,103 +391,183 @@ final class MenuBarConcealer {
     /// and up never do.
     private static let clickLift = Duration.milliseconds(120)
 
-    /// System items that ignore an Accessibility press (measured on macOS
-    /// 27.0); others are pressed first, which needs no lift.
-    private var itemsIgnoringPress: Set<String> = [
-        "com.apple.menuextra.clock",
-        "com.apple.menuextra.battery",
-        "com.apple.menuextra.wifi",
-    ]
+    /// Probe each item on this MenuBarAgent instance before using the replay fallback.
+    private var itemsIgnoringPress = Set<String>()
+    private var agentPID: pid_t?
 
     /// The system item whose panel a bridged click last opened.
     private var itemShowingPanel: String?
 
-    /// The release of a held-back press is held back with it until then.
-    private var heldReleaseUntil: ContinuousClock.Instant?
+    /// Starting with 27.3.1, native clicks already toggle the panel while
+    /// hiding is active. A second press can dismiss it during its first frame.
+    private var clickTap: EventTap? {
+        if #available(macOS 27.3.1, *) {
+            return nil
+        }
+        return legacyClickTap
+    }
 
-    /// Holds back clicks on system items while anything is hidden.
-    private lazy var clickTap = EventTap(
+    /// Never hold the HID stream while waiting on MenuBarAgent. Even a short
+    /// AX messaging timeout in an active tap can stall the physical pointer.
+    private lazy var legacyClickTap = EventTap(
         label: "Concealer click bridge",
-        options: .defaultTap,
+        options: .listenOnly,
         location: .hidEventTap,
         place: .headInsertEventTap,
-        types: [.leftMouseDown, .leftMouseUp]
+        types: [.leftMouseDown]
     ) { [weak self] proxy, type, event in
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             proxy.enable()
             return event
         }
-        return self?.handleClick(type: type, event: event) ?? event
-    }
-
-    private func handleClick(type: CGEventType, event: CGEvent) -> CGEvent? {
-        guard event.getIntegerValueField(.eventSourceUserData) != Self.replayMarker else {
-            return event
-        }
-        if type == .leftMouseUp {
-            guard let until = heldReleaseUntil, ContinuousClock.now < until else {
-                heldReleaseUntil = nil
-                return event
-            }
-            heldReleaseUntil = nil
-            return nil
-        }
         guard
-            isConcealing,
-            let item = Self.systemItem(at: event.location)
+            let self,
+            event.getIntegerValueField(.eventSourceUserData) != Self.replayMarker,
+            !event.flags.contains(.maskCommand),
+            !isReplayingClick,
+            appState?.menuBarManager.iceBarPanel.isActivatingAXItem != true
         else {
             return event
         }
-        heldReleaseUntil = .now + .seconds(1)
-        let location = event.location
-        Task { [weak self] in
-            await self?.bridge(clickAt: location, on: item)
-        }
-        return nil
+        observeClick(at: event.location)
+        return event
     }
 
-    /// Gets a held-back click to a system item.
-    private func bridge(clickAt location: CGPoint, on item: (element: AXUIElement, identifier: String)) async {
-        // A click while a system panel is up is the click that closes it,
-        // and Escape does that without lifting the hiding.
-        if Self.openPanelWindow() != nil {
-            Self.postEscape()
-            guard item.identifier != itemShowingPanel else {
+    private func observeClick(at point: CGPoint) {
+        let previous = clickTask
+        clickTask = Task { [weak self] in
+            await previous?.value
+            guard
+                let self, isConcealing,
+                NSScreen.screens.contains(where: {
+                    let bounds = CGDisplayBounds($0.displayID)
+                    return bounds.contains(point) && point.y < bounds.minY + 40
+                })
+            else {
+                return
+            }
+            let start = ContinuousClock.now
+            let panel = Self.openPanelWindow()
+            guard let item = await Self.systemItem(at: point) else {
+                return
+            }
+            if item.pid != agentPID {
+                agentPID = item.pid
+                itemsIgnoringPress.removeAll()
                 itemShowingPanel = nil
+            }
+            // A native click may already have opened or dismissed the panel.
+            try? await Task.sleep(until: start + .milliseconds(60), clock: .continuous)
+            await bridge(clickAt: point, on: (item.element, item.identifier), previousPanel: panel)
+            let duration = start.duration(to: .now).components
+            let ms = duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
+            Logger.concealer.info("Async system click finished in \(ms) ms")
+        }
+    }
+
+    /// Assist a click only if MenuBarAgent has not already handled it.
+    private func bridge(clickAt location: CGPoint, on item: (element: AXUIElement, identifier: String), previousPanel: Int?) async {
+        let current = Self.openPanelWindow()
+        if current != previousPanel {
+            if current != nil {
+                itemShowingPanel = item.identifier
+                return
+            }
+            if itemShowingPanel == item.identifier {
+                itemShowingPanel = nil
+                return
+            }
+        } else if current != nil {
+            Self.postEscape()
+            let closing = itemShowingPanel == item.identifier
+            itemShowingPanel = nil
+            if closing {
                 return
             }
             try? await Task.sleep(for: .milliseconds(120))
         }
-        // Control Center opens from a press while items are hidden.
         if !itemsIgnoringPress.contains(item.identifier) {
             let before = Self.windowNumbers()
             await Self.press(item.element)
             if await Self.waitForPanel(after: before) {
                 itemShowingPanel = item.identifier
+                Logger.concealer.info("System panel opened without revealing")
                 return
             }
-            itemsIgnoringPress.insert(item.identifier)
         }
-        await suspend(for: Self.clickLift)
-        Self.replayClick(at: location)
-        itemShowingPanel = item.identifier
+        guard Self.openPanelWindow() == nil else {
+            return
+        }
+        await replayWhileRevealed(at: location, identifier: item.identifier)
     }
 
-    /// Lifts the hiding for a moment and returns once it is really gone.
-    private func suspend(for duration: Duration) async {
-        suspendedUntil = .now + duration
-        let previous = applyTask
-        let release = Task { [weak self] in
-            await previous?.value
-            self?.releaseAll()
+    /// Keep the original bar visible while MenuBarAgent requires a real click.
+    /// No captures are persisted and the windows never receive input.
+    private static func barCovers() async -> [NSPanel] {
+        guard #available(macOS 27, *), ScreenCapture.cachedCheckPermissions() else {
+            return []
         }
-        applyTask = release
-        await release.value
-        Task { [weak self] in
-            try? await Task.sleep(for: duration)
-            self?.suspendedUntil = nil
-            self?.update()
+        var panels = [NSPanel]()
+        for screen in NSScreen.screens {
+            guard let height = screen.getMenuBarHeight(), height > 0, height < 100 else {
+                continue
+            }
+            var bounds = CGDisplayBounds(screen.displayID)
+            bounds.size.height = height
+            guard let image = try? await SCScreenshotManager.captureImage(in: bounds) else {
+                continue
+            }
+            let frame = CGRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: screen.frame.width, height: height)
+            let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.ignoresMouseEvents = true
+            panel.hasShadow = false
+            panel.hidesOnDeactivate = false
+            panel.animationBehavior = .none
+            panel.level = .statusBar + 1
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.contentView = NSImageView(image: NSImage(cgImage: image, size: frame.size))
+            panel.setFrame(frame, display: true)
+            panels.append(panel)
         }
+        return panels
+    }
+
+    private func replayWhileRevealed(at location: CGPoint, identifier: String) async {
+        guard #available(macOS 27, *) else {
+            return
+        }
+        let covers = await Self.barCovers()
+        isReplayingClick = true
+        await applyTask?.value
+        defer {
+            covers.forEach { $0.orderOut(nil) }
+            isReplayingClick = false
+            if !isConcealing {
+                clickTap?.disable()
+            }
+            update()
+        }
+        guard Self.openPanelWindow() == nil, await Self.systemItem(at: location)?.identifier == identifier else {
+            return
+        }
+        covers.forEach { $0.orderFrontRegardless() }
+        if !covers.isEmpty {
+            NSApp.updateWindows()
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        releaseAll()
+        if await Self.systemItem(at: location)?.identifier == identifier {
+            Self.replayClick(at: location)
+            try? await Task.sleep(for: Self.clickLift)
+        }
+        await apply()
+        try? await Task.sleep(for: .milliseconds(80))
+        let opened = Self.openPanelWindow() != nil
+        itemShowingPanel = opened ? identifier : nil
+        if opened {
+            itemsIgnoringPress.insert(identifier)
+        }
+        Logger.concealer.info("Click replay covers=\(covers.count) opened=\(opened)")
     }
 
     /// The system item at a point (CoreGraphics coordinates), if any.
@@ -479,13 +575,13 @@ final class MenuBarConcealer {
     /// Asks Accessibility what is there rather than using cached frames:
     /// unlike other apps' items, MenuBarAgent reports the right element on
     /// every display.
-    private static func systemItem(at point: CGPoint) -> (element: AXUIElement, identifier: String)? {
-        guard
-            let bounds = NSScreen.screens.lazy.map({ CGDisplayBounds($0.displayID) }).first(where: { $0.contains(point) }),
-            point.y < bounds.minY + 40
-        else {
-            return nil
-        }
+    private static func systemItem(at point: CGPoint) async -> (element: AXUIElement, identifier: String, pid: pid_t)? {
+        await Task.detached(priority: .userInitiated) {
+            systemItemAtPosition(point)
+        }.value
+    }
+
+    private nonisolated static func systemItemAtPosition(_ point: CGPoint) -> (element: AXUIElement, identifier: String, pid: pid_t)? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.25)
         var element: AXUIElement?
@@ -500,9 +596,15 @@ final class MenuBarConcealer {
         guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.MenuBarAgent" else {
             return nil
         }
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var identifier: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, "AXIdentifier" as CFString, &identifier)
-        return (element, identifier as? String ?? "")
+        guard
+            AXUIElementCopyAttributeValue(element, "AXIdentifier" as CFString, &identifier) == .success,
+            let identifier = identifier as? String, !identifier.isEmpty
+        else {
+            return nil
+        }
+        return (element, identifier, pid)
     }
 
     /// The processes that draw the system items' panels.
@@ -555,23 +657,29 @@ final class MenuBarConcealer {
 
     /// Presses an element off the main thread, which the call can block.
     private static func press(_ element: AXUIElement) async {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = AXUIElementPerformAction(element, kAXPressAction as CFString)
-                continuation.resume()
-            }
-        }
+        _ = await Task.detached(priority: .userInitiated) {
+            AXUIElementPerformAction(element, kAXPressAction as CFString)
+        }.value
+    }
+
+    private static func clickEventSource() -> CGEventSource? {
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0
+        let mask: CGEventFilterMask = [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents]
+        source?.setLocalEventsFilterDuringSuppressionState(mask, state: .eventSuppressionStateSuppressionInterval)
+        source?.setLocalEventsFilterDuringSuppressionState(mask, state: .eventSuppressionStateRemoteMouseDrag)
+        return source
     }
 
     private static func postEscape() {
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = clickEventSource()
         for down in [true, false] {
             CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap)
         }
     }
 
     private static func replayClick(at location: CGPoint) {
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = clickEventSource()
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             guard let event = CGEvent(
                 mouseEventSource: source,

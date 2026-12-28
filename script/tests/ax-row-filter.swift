@@ -1,141 +1,216 @@
-//
-//  ax-row-filter.swift
-//  Ice
-//
-
-// Exercises the actual AX row scan and shared classifier with controlled discovery geometry.
+// Run from the repository root with swift script/tests/ax-row-filter.swift.
+// Exercise the production row filter and click bridge without touching the desktop.
 import Foundation
 
-let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    .deletingLastPathComponent().deletingLastPathComponent().path
-let source = try String(contentsOfFile: repo + "/Ice/UI/IceBar/IceBar.swift", encoding: .utf8)
-let discovery = try String(contentsOfFile: repo + "/Ice/MenuBar/MenuBarItems/MenuBarItemAXDiscovery.swift", encoding: .utf8)
-func method(_ signature: String, in source: String) -> String {
-    let start = source.range(of: signature)!.lowerBound
-    let end = source.range(of: "\n    }\n", range: start..<source.endIndex)!.upperBound
-    return String(source[start..<end]).replacingOccurrences(of: "private func", with: "func")
+let bar = try String(contentsOfFile: "Ice/UI/IceBar/IceBar.swift", encoding: .utf8)
+let concealer = try String(contentsOfFile: "Ice/MenuBar/Concealment/MenuBarConcealer.swift", encoding: .utf8)
+func extract(_ source: String, _ start: String, _ end: String) -> String {
+    guard let a = source.range(of: start), let b = source.range(of: end, range: a.upperBound..<source.endIndex) else {
+        fatalError("Missing production block: \(start)")
+    }
+    return String(source[a.lowerBound..<b.lowerBound])
 }
-let scan = method("    private func scanAXRowsOnce(", in: source)
-    .replacingOccurrences(of: "NSWorkspace", with: "FixtureWorkspace")
-    .replacingOccurrences(of: "NSRunningApplication", with: "FixtureApplication")
-let classification = ["    static func classify(", "    static func normalizedDividers(", "    static func isSettledDividerFrame("]
-    .map { method($0, in: discovery) }.joined(separator: "\n")
-let fixtures = #"""
+let filter = extract(bar, "        for entry in entries where", "            // Same icon selection")
+let memory = try String(contentsOfFile: "Ice/UI/IceBar/IceBarItemMemory.swift", encoding: .utf8)
+let discovery = try String(contentsOfFile: "Ice/MenuBar/MenuBarItems/MenuBarItemAXDiscovery.swift", encoding: .utf8)
+let memoryMethods = extract(memory, "    private static let defaultsKey", "    /// Whether a frame")
+    .replacingOccurrences(of: "UserDefaults.standard", with: "Store.shared") +
+    extract(memory, "    static func learn(", "    /// The live item matching")
+let classification = extract(discovery, "    static func classify(", "    /// Returns true when the app")
+let bridge = extract(concealer, "    private func bridge(", "\n    }\n") + "\n    }"
+let policy = extract(concealer, "    private var itemsIgnoringPress", "    /// The system item whose panel")
+// Compile the actual tap selection and activation with a dummy tap and both OS branches.
+let tapSelection = extract(concealer, "    private var itemShowingPanel:", "    /// Never hold")
+    .replacingOccurrences(of: "#available(macOS 27.3.1, *)", with: "native")
+let tapDeclaration = extract(concealer, "    private lazy var ", "    private func observeClick(")
+    .components(separatedBy: " = EventTap(")[0]
+let activation = extract(concealer, "            live = (token, concealed, allowed)", "            Logger.concealer.info(\"Hiding")
+    .components(separatedBy: "\n").dropFirst().joined(separator: "\n")
+let fixture = #"""
 import Cocoa
-struct FixtureApplication {
-    init?(processIdentifier: pid_t) {}
-    var icon: NSImage? { nil }
+enum Section { case hidden, alwaysHidden }
+struct Entry {
+    let bundleID: String
+    let sectionName: Section
+    var key: String { bundleID }
 }
-struct FixtureWorkspace {
-    static let shared = FixtureWorkspace()
-    let runningApplications = [FixtureApplication]()
+struct Item { let axFrame: Bool }
+enum IceBarItemMemory {
+    static let entries = (1...9).map { Entry(bundleID: String($0), sectionName: $0 == 9 ? .alwaysHidden : .hidden) }
+    static func isDrawnInMenuBar(_ frame: Bool) -> Bool { frame }
 }
+func rows(fromReveal: Bool, restored: Bool, showsAlwaysHidden: Bool = true, exited: Set<String> = []) -> Int {
+    let entries = IceBarItemMemory.entries
+    let running = Set(entries.map(\.bundleID)).subtracting(exited)
+    let live = Dictionary(uniqueKeysWithValues: running.map { ($0, Item(axFrame: true)) })
+    let concealed: Set<String> = restored ? running : []
+    var count = 0
+    // FILTER
+            count += 1
+        }
+    return count
+}
+
 enum MenuBarItemAXDiscovery {
-    enum SectionKind { case visible, hidden, alwaysHidden }
     struct AXMenuBarItem {
-        let pid: pid_t = 42
-        let bundleID: String? = nil
-        let identifier: String? = nil
-        let title: String?
-        var displayName: String { title ?? "unknown" }
+        let bundleID: String?
+        let identifier: String?
+        let title: String? = nil
         let axFrame: CGRect?
     }
-    static var items = [AXMenuBarItem]()
-    static var dividers: (hidden: CGRect?, alwaysHidden: CGRect?) = (nil, nil)
-    static func discoverItems(in apps: [FixtureApplication]) -> [AXMenuBarItem] { items }
-    static func dividerFrames() -> (hidden: CGRect?, alwaysHidden: CGRect?) { dividers }
-    static func systemImageName(forIdentifier id: String?) -> String? { nil }
-    static func inputSourceIcon() -> NSImage? { nil }
-    // PRODUCTION_CLASSIFICATION
+    enum SectionKind { case visible, hidden, alwaysHidden }
+    // CLASSIFY
 }
-struct AXRowItem {
-    let id: String
-    let item: MenuBarItemAXDiscovery.AXMenuBarItem
-    let title: String?
-    let displayName: String
-    let systemImage: String?
-    let appIcon: NSImage?
-    let midX: CGFloat?
-}
-struct Window { let frame: CGRect }
-final class ControlItem { var window: Window? }
-final class Section {
-    enum Name { case hidden, alwaysHidden }
-    let controlItem = ControlItem()
-}
-final class MenuBarManager {
-    let hidden = Section()
-    let alwaysHidden = Section()
-    func section(withName name: Section.Name) -> Section? { name == .hidden ? hidden : alwaysHidden }
-}
-final class AppState { var isActiveSpaceFullscreen = false }
-struct Screen {
-    let displayID = 1
-    let frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
-}
-enum MenuBarOverlayPanelContentView {
-    static var width: CGFloat?
-    static func currentTrailingVisibleWidth(for displayID: Int) -> CGFloat? { width }
-}
-struct Logger {
-    static let iceBar = Logger()
-    func info(_ message: String) {}
-}
-@MainActor final class Content {
-    let section = Section.Name.hidden
-    let menuBarManager = MenuBarManager()
-    let appState = AppState()
-    let screen = Screen()
-    var axRows = [AXRowItem]()
-    // PRODUCTION_SCAN
-}
-@MainActor func runTests() async {
-    var failures = 0
-    func expect(_ name: String, _ passed: Bool) {
-        print("\(passed ? "PASS" : "FAIL"): \(name)")
-        if !passed { failures += 1 }
+enum MenuBarConcealer {
+    static func menuBarDisplay(containing frame: CGRect) -> CGDirectDisplayID? {
+        frame.minY == 0 ? 1 : 2
     }
-    func divider(_ x: CGFloat?) -> CGRect? { x.map { CGRect(x: $0, y: 0, width: 20, height: 24) } }
-    func check(_ name: String, hidden: CGFloat?, always: CGFloat?, width: CGFloat? = nil,
-               fullscreen: Bool = false, nativeHidden: CGFloat? = nil, expected: [String]) async {
-        let content = Content()
-        content.appState.isActiveSpaceFullscreen = fullscreen
-        content.menuBarManager.hidden.controlItem.window = divider(nativeHidden).map { Window(frame: $0) }
-        MenuBarItemAXDiscovery.dividers = (divider(hidden), divider(always))
-        MenuBarOverlayPanelContentView.width = width
-        await content.scanAXRowsOnce(attempt: 0)
-        expect(name, content.axRows.compactMap(\.title) == expected)
-    }
-    MenuBarItemAXDiscovery.items = [1000, 600, 400].map {
-        .init(title: String($0), axFrame: CGRect(x: $0 - 10, y: 0, width: 20, height: 24))
-    } + [.init(title: "unframed", axFrame: nil)]
-    await check("known dividers exclude visible items", hidden: 800, always: 500, expected: ["400", "600"])
-    await check("missing always-hidden divider retains hidden items", hidden: 800, always: nil, expected: ["400", "600"])
-    await check("missing hidden boundary does not discard unknown items", hidden: nil, always: 500, expected: ["400", "600", "1000", "unframed"])
-    await check("partial geometry uses the visible-region fallback", hidden: nil, always: 500, width: 200, expected: ["400", "600"])
-    await check("both missing dividers use the visible-region fallback", hidden: nil, always: nil, width: 200, expected: ["400", "600"])
-    await check("missing geometry without a visible region retains all items", hidden: nil, always: nil, expected: ["400", "600", "1000", "unframed"])
-    await check("fullscreen ignores stale visible-region geometry", hidden: nil, always: 500, width: 200, fullscreen: true, expected: ["400", "600", "1000", "unframed"])
-    await check("native hidden-divider fallback retains classification", hidden: nil, always: 500, nativeHidden: 800, expected: ["400", "600"])
-    await check("parking-spacer geometry is not a hidden boundary", hidden: 7, always: 500, width: 200, expected: ["400", "600"])
-    await check("zero visible width is ignored", hidden: nil, always: 500, width: 0, expected: ["400", "600", "1000", "unframed"])
-    await check("oversized visible width is ignored", hidden: nil, always: 500, width: 1400, expected: ["400", "600", "1000", "unframed"])
-    expect("shared classifier still treats nil as a disabled section", MenuBarItemAXDiscovery.classify(centerX: 600, hiddenDividerX: nil, alwaysHiddenDividerX: 500) == .visible)
-    exit(failures == 0 ? 0 : 1)
 }
-await runTests()
+final class Store {
+    static let shared = Store()
+    var data: Data?
+    func data(forKey: String) -> Data? { data }
+    func set(_ value: Data, forKey: String) { data = value }
+}
+enum Memory {
+    struct Entry: Codable {
+        let key: String
+        let bundleID: String
+        let identifier: String?
+        let title: String?
+        let section: Int
+        let order: Double
+    }
+    // LEARN
+}
+func scan(_ positions: [String: Int], previous: Set<String> = [], y: Int = 0) -> (entries: [Memory.Entry], missing: Set<String>) {
+    let items = positions.map { name, x in
+        MenuBarItemAXDiscovery.AXMenuBarItem(bundleID: "app", identifier: name,
+            axFrame: CGRect(x: x, y: y, width: 10, height: 22))
+    }
+    return Memory.learn(from: items, hiddenDividerX: 800, alwaysHiddenDividerX: 500, display: 1, previouslyMissing: previous)
+}
+
+final class EventTap {
+    var enabled = false
+    func enable() { enabled = true }
+}
+final class TapOwner {
+    var native = false
+    // TAP_SELECTION
+    // TAP_DECLARATION = EventTap()
+    func activated(native: Bool) -> Bool {
+        self.native = native
+        // ACTIVATE
+        return (clickTap as EventTap?)?.enabled == true
+    }
+}
+
+final class Bridge {
+    // POLICY
+    var itemShowingPanel: String?
+    var lifts = 0
+    static var panel: Int?
+    static var acceptsPress = true
+    static func openPanelWindow() -> Int? { panel }
+    static func postEscape() { panel = nil }
+    static func windowNumbers() -> Set<Int> { [] }
+    static func press(_ element: AXUIElement) async { if acceptsPress { panel = 1 } }
+    static func waitForPanel(after: Set<Int>) async -> Bool { panel != nil }
+    func replayWhileRevealed(at location: CGPoint, identifier: String) async {
+        lifts += 1
+        Self.panel = 1
+        itemShowingPanel = identifier
+    }
+    enum Logger { static let concealer = LoggerStub() }
+    struct LoggerStub { func info(_ text: String) {} }
+    // BRIDGE
+    func click(_ name: String, previous: Int? = Bridge.panel) async {
+        await bridge(clickAt: .zero, on: (AXUIElementCreateSystemWide(), "com.apple.menuextra." + name), previousPanel: previous)
+    }
+}
+var failures = 0
+func check(_ name: String, _ ok: Bool) {
+    print(ok ? "PASS" : "FAIL", name)
+    if !ok { failures += 1 }
+}
+check("fresh rows before rehide", rows(fromReveal: true, restored: false) == 9)
+check("fresh rows after rehide", rows(fromReveal: true, restored: true) == 9)
+check("disabled section and exited app", rows(fromReveal: true, restored: false, showsAlwaysHidden: false, exited: ["1"]) == 7)
+check("stable visible items excluded", rows(fromReveal: false, restored: false) == 0)
+check("stale frames of concealed items", rows(fromReveal: false, restored: true) == 9)
+Memory.entries = scan(["left": 400, "middle": 600, "right": 900]).entries
+check("classify and order sections", Memory.entries.map(\.section) == [2, 1])
+check("unreadable host retained", scan([:]).entries.count == 2)
+check("other display cannot overwrite memory", scan(["middle": 900], y: 500).entries.count == 2)
+check("item moved to visible", scan(["left": 400, "middle": 900]).entries.count == 1)
+let partial = scan(["left": 400])
+check("first partial scan keeps record", partial.entries.count == 2)
+check("repeat confirms disappearance", scan(["left": 400], previous: partial.missing).entries.count == 1)
+check("recovered item survives", scan(["left": 400, "middle": 600], previous: partial.missing).entries.count == 2)
+check("uncommitted scan leaves memory unchanged", Memory.entries.count == 2)
+let host = "com.apple.MenuBarAgent"
+let overlay = "live-activity-pill-com.apple.accessibility.AXVisualSupportAgent"
+let av = "av-module-pill-1F28549C-0526-4AB0-98FA-BEBD2DE9160C"
+let controls = ["com.apple.menuextra.battery", "live-activity-pill-example"]
+let extras = ([overlay, av] + controls).map {
+    MenuBarItemAXDiscovery.AXMenuBarItem(bundleID: host, identifier: $0, axFrame: CGRect(x: 600, y: 0, width: 20, height: 22))
+}
+Memory.entries = ([overlay, av] + controls).map {
+    Memory.Entry(key: "\(host)|\($0)#0", bundleID: host, identifier: $0, title: nil, section: 1, order: 600)
+}
+check("old cache drops only the two system indicators", Set(Memory.entries.compactMap(\.identifier)) == Set(controls))
+let refreshed = Memory.learn(from: extras, hiddenDividerX: 800, alwaysHiddenDividerX: nil, display: 1, previouslyMissing: [])
+check("refresh cannot reintroduce excluded indicators", Set(refreshed.entries.compactMap(\.identifier)) == Set(controls))
+let rotated = MenuBarItemAXDiscovery.AXMenuBarItem(bundleID: host, identifier: "av-module-pill-\(UUID())", axFrame: nil)
+check("AV session identifier may change", Memory.keyedItems([rotated]).isEmpty)
+let other = MenuBarItemAXDiscovery.AXMenuBarItem(bundleID: "third.party", identifier: av, axFrame: nil)
+check("unrelated apps with similar identifiers remain", Memory.keyedItems([other]).count == 1)
+check("macOS 27.3.1+ leaves system clicks to macOS", !TapOwner().activated(native: true))
+check("older assessment mode still enables the bridge", TapOwner().activated(native: false))
+let bridge = Bridge()
+for item in ["wifi", "battery", "controlcenter"] {
+    Bridge.panel = nil
+    let previous = bridge.lifts
+    await bridge.click(item)
+    check(item + " opens without revealing", Bridge.panel != nil && bridge.lifts == previous)
+    await bridge.click(item)
+    check(item + " toggles closed", Bridge.panel == nil)
+}
+Bridge.panel = 5
+await bridge.click("wifi", previous: nil)
+check("native opening does not double-toggle", Bridge.panel == 5)
+Bridge.panel = nil
+await bridge.click("wifi", previous: 5)
+check("native closing does not reopen", Bridge.panel == nil)
+Bridge.acceptsPress = false
+await bridge.click("battery")
+check("unresponsive item needs one replay", bridge.lifts == 1 && Bridge.panel != nil)
+exit(failures == 0 ? 0 : 1)
 """#
-let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ice-row-filter-test-\(UUID().uuidString)")
-try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-let generated = directory.appendingPathComponent("row-filter.swift")
-try fixtures.replacingOccurrences(of: "    // PRODUCTION_CLASSIFICATION", with: classification)
-    .replacingOccurrences(of: "    // PRODUCTION_SCAN", with: scan)
-    .write(to: generated, atomically: true, encoding: .utf8)
+let callback = extract(concealer, "    /// Never hold", "        clickTask = Task")
+guard callback.contains("options: .listenOnly"), callback.contains("Self.replayMarker"),
+      !callback.contains("systemItem(at:"), !callback.contains("AXUIElement"), !callback.contains("openPanelWindow("),
+      concealer.contains("localEventsSuppressionInterval = 0") else {
+    print("FAIL: synchronous input or suppression in system click path")
+    exit(1)
+}
+print("PASS: passive tap, no synchronous AX work or mouse suppression")
 let runner = Process()
 runner.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
-runner.arguments = [generated.path]
+runner.arguments = ["-"]
+let pipe = Pipe()
+runner.standardInput = pipe
 try runner.run()
+let program = fixture.replacingOccurrences(of: "// FILTER", with: filter)
+    .replacingOccurrences(of: "// LEARN", with: memoryMethods)
+    .replacingOccurrences(of: "// CLASSIFY", with: classification)
+    .replacingOccurrences(of: "// TAP_SELECTION", with: tapSelection)
+    .replacingOccurrences(of: "// TAP_DECLARATION", with: tapDeclaration)
+    .replacingOccurrences(of: "// ACTIVATE", with: activation)
+    .replacingOccurrences(of: "// POLICY", with: policy)
+    .replacingOccurrences(of: "// BRIDGE", with: bridge)
+pipe.fileHandleForWriting.write(Data(program.utf8))
+try pipe.fileHandleForWriting.close()
 runner.waitUntilExit()
-let status = runner.terminationStatus
-try FileManager.default.removeItem(at: directory)
-exit(status)
+exit(runner.terminationStatus)

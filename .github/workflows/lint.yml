@@ -40,3 +40,9 @@ jobs:
           /tmp/swiftlint/swiftlint version
       - name: Run SwiftLint
         run: swiftlint --strict
+  ice-bar-regressions:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Ice Bar refresh and system clicks
+        run: swift script/tests/ax-row-filter.swift

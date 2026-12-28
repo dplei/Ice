@@ -291,6 +291,32 @@ enum MenuBarItemAXDiscovery {
         return result == .success
     }
 
+    /// Clicks the item with the left mouse button at its current frame, then
+    /// puts the cursor back. Returns false, without clicking, when the item
+    /// reports no frame. AX coordinates share the event system's top-left origin.
+    static func click(_ item: AXMenuBarItem) -> Bool {
+        guard
+            isTrusted(),
+            let frame = frame(of: item.element),
+            !frame.isEmpty
+        else {
+            return false
+        }
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        let source = CGEventSource(stateID: .hidSystemState)
+        let originalLocation = CGEvent(source: nil)?.location
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+        }
+        if let originalLocation {
+            CGWarpMouseCursorPosition(originalLocation)
+        }
+        os.Logger(subsystem: "com.jordanbaird.Ice", category: "AXDiscovery")
+            .info("axClick pid=\(item.pid) at=\(String(describing: point), privacy: .public)")
+        return true
+    }
+
     /// Frames (in AX coordinates, same system as `AXMenuBarItem.axFrame`) of Ice's
     /// dividers, looked up via Accessibility.
     ///

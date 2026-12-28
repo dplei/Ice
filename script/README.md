@@ -23,6 +23,7 @@ Install SwiftLint first if needed: `brew install swiftlint`.
 swift script/tests/item-discovery.swift
 swift script/tests/ice-bar-position.swift
 swift script/tests/ax-item-press.swift
+swift script/tests/ax-row-filter.swift
 swift script/tests/ax-activation.swift
 swift script/tests/trailing-pill.swift
 ```

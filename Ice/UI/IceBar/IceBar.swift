@@ -22,6 +22,8 @@ final class IceBarPanel: NSPanel {
 
     private var cancellables = Set<AnyCancellable>()
 
+    private(set) var presentationID = UUID()
+
     private var axActivationTask: Task<Void, Never>?
 
     /// Clicks in other apps dismiss the dropdown. Our own status items are local
@@ -155,6 +157,10 @@ final class IceBarPanel: NSPanel {
                 return
             }
 
+            await appState.menuBarManager.concealer.finishPendingClicks()
+            guard !Task.isCancelled else {
+                return
+            }
             isActivatingAXItem = true
             let sections = appState.menuBarManager.sections.filter {
                 $0.isEnabled && $0.controlItem.state == .hideItems
@@ -186,11 +192,11 @@ final class IceBarPanel: NSPanel {
         return task
     }
 
-    /// Waits for the revealed dividers to settle, learns which items sit in the
-    /// hidden sections, and returns every discovered item.
+    /// Classify the revealed scan once. Frames from this scan are not evidence of visibility.
     @MainActor
-    private func learnRevealedItems() async throws -> [MenuBarItemAXDiscovery.AXMenuBarItem] {
+    private func learnRevealedItems() async throws -> [IceBarItemMemory.Entry]? {
         let alwaysHiddenEnabled = appState?.menuBarManager.section(withName: .alwaysHidden)?.isEnabled == true
+        var previouslyMissing = Set<String>()
         var found = [MenuBarItemAXDiscovery.AXMenuBarItem]()
         for attempt in 0..<8 {
             let apps = NSWorkspace.shared.runningApplications
@@ -200,30 +206,89 @@ final class IceBarPanel: NSPanel {
                     MenuBarItemAXDiscovery.dividerFrames()
                 )
             }.value
+            try Task.checkCancellation()
             found = scan.0
-            let hidden = scan.1.hidden.flatMap { MenuBarItemAXDiscovery.isSettledDividerFrame($0) ? $0.minX : nil }
-            let alwaysHidden = scan.1.alwaysHidden.flatMap { MenuBarItemAXDiscovery.isSettledDividerFrame($0) ? $0.minX : nil }
-            // Wait for both dividers; the last attempt settles for the Hidden one.
-            if let hidden, alwaysHidden != nil || !alwaysHiddenEnabled || attempt == 7 {
-                IceBarItemMemory.learn(
+            if
+                !found.isEmpty,
+                let hidden = scan.1.hidden,
+                let display = MenuBarConcealer.menuBarDisplay(containing: hidden),
+                !alwaysHiddenEnabled || scan.1.alwaysHidden.map({
+                    $0.midX < hidden.midX && MenuBarConcealer.menuBarDisplay(containing: $0) == display
+                }) == true
+            {
+                let scanResult = IceBarItemMemory.learn(
                     from: found,
-                    hiddenDividerX: hidden,
-                    alwaysHiddenDividerX: alwaysHiddenEnabled ? alwaysHidden : nil
+                    hiddenDividerX: hidden.minX,
+                    alwaysHiddenDividerX: alwaysHiddenEnabled ? scan.1.alwaysHidden?.minX : nil,
+                    display: display,
+                    previouslyMissing: previouslyMissing
                 )
-                Logger.iceBar.info("learned items attempt=\(attempt) found=\(found.count) remembered=\(IceBarItemMemory.entries.count)")
-                return found
+                if !scanResult.missing.isSubset(of: previouslyMissing), attempt < 7 {
+                    previouslyMissing = scanResult.missing
+                    try await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                let entries = scanResult.entries
+                Logger.iceBar.info("learned items attempt=\(attempt) found=\(found.count) remembered=\(entries.count)")
+                return entries
             }
             try await Task.sleep(for: .milliseconds(150))
         }
         Logger.iceBar.error("learn: dividers never settled found=\(found.count)")
+        return nil
+    }
+
+    /// Waits for the revealed dividers to settle and returns the items of the
+    /// apps with `bundleID` only. Scanning every app took seconds per press;
+    /// the memory is left to ``learnRevealedItems()``, since one app's items
+    /// are not enough to relearn the sections.
+    @MainActor
+    private func revealedItems(of bundleID: String) async throws -> [MenuBarItemAXDiscovery.AXMenuBarItem] {
+        let alwaysHiddenEnabled = appState?.menuBarManager.section(withName: .alwaysHidden)?.isEnabled == true
+        var found = [MenuBarItemAXDiscovery.AXMenuBarItem]()
+        for attempt in 0..<8 {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            let scan = await Task.detached(priority: .userInitiated) {
+                (
+                    MenuBarItemAXDiscovery.discoverItems(in: apps),
+                    MenuBarItemAXDiscovery.dividerFrames()
+                )
+            }.value
+            found = scan.0
+            let isSettled = { (frame: CGRect?) in frame.map(MenuBarItemAXDiscovery.isSettledDividerFrame) == true }
+            // For activation the Hidden divider alone suffices on the last attempt.
+            if isSettled(scan.1.hidden), isSettled(scan.1.alwaysHidden) || !alwaysHiddenEnabled || attempt == 7 {
+                Logger.iceBar.info("revealed items attempt=\(attempt) bundleID=\(bundleID) found=\(found.count)")
+                return found
+            }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        Logger.iceBar.error("revealedItems: divider never settled bundleID=\(bundleID)")
         return found
     }
 
     /// Briefly reveals the hidden sections to learn which items they hold.
-    func refreshItemMemory() async {
-        await runRevealed(supersede: false) { [weak self] in
-            _ = try await self?.learnRevealedItems()
-        }.value
+    func refreshItemMemory() async -> [IceBarItemMemory.Entry]? {
+        let id = presentationID
+        var result: [IceBarItemMemory.Entry]?
+        let task = runRevealed(supersede: false) { [weak self] in
+            guard let self, presentationID == id, let manager = appState?.menuBarManager else {
+                return
+            }
+            let revisions = manager.sections.map(\.stateRevision)
+            let enabled = manager.sections.map(\.isEnabled)
+            let entries = try await learnRevealedItems()
+            guard presentationID == id, revisions == manager.sections.map(\.stateRevision), enabled == manager.sections.map(\.isEnabled) else {
+                return
+            }
+            result = entries
+        }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        return result
     }
 
     /// Reveals the hidden sections, finds the item again, and presses it via
@@ -236,7 +301,7 @@ final class IceBarPanel: NSPanel {
             guard let self else {
                 return
             }
-            let found = try await learnRevealedItems()
+            let found = try await revealedItems(of: entry.bundleID)
             try Task.checkCancellation()
             guard let item = IceBarItemMemory.match(entry, in: found) ?? liveItem else {
                 Logger.iceBar.error("activate: \(entry.key) not found after reveal")
@@ -248,8 +313,10 @@ final class IceBarPanel: NSPanel {
             // cancelling the outer task only supersedes a request still waiting to press.
             try await Task { @MainActor in
                 let previousWindows = Set(WindowInfo.getOnScreenWindows().map(\.windowID))
+                // A real left click does what clicking the icon does; AXPress opens
+                // the item's menu instead, like a right click, in some apps.
                 let acknowledged = await Task.detached(priority: .userInitiated) {
-                    MenuBarItemAXDiscovery.press(item)
+                    MenuBarItemAXDiscovery.click(item) || MenuBarItemAXDiscovery.press(item)
                 }.value
 
                 // AX success alone is not evidence of a menu. Conversely, a modal menu
@@ -290,6 +357,8 @@ final class IceBarPanel: NSPanel {
             return
         }
 
+        presentationID = UUID()
+        let id = presentationID
         // Important that we set the navigation state and current section before updating the cache.
         appState.navigationState.isIceBarPresented = true
         currentSection = section
@@ -302,7 +371,7 @@ final class IceBarPanel: NSPanel {
 
         // A newer show() may have claimed the panel while waiting for the cache —
         // bail out without closing (the panel now belongs to that show).
-        guard currentSection == section else {
+        guard presentationID == id, currentSection == section else {
             return
         }
 
@@ -368,6 +437,7 @@ final class IceBarPanel: NSPanel {
     }
 
     override func close() {
+        presentationID = UUID()
         dismissPopover()
         super.close()
         currentSection = nil
@@ -496,11 +566,15 @@ private struct IceBarContentView: View {
     /// The panel builds a new view each time it opens. Rows from the last scan
     /// are shown at once while a fresh scan runs, instead of a spinner.
     @MainActor private static var lastAXRows = [AXRowItem]()
+    /// Whether a scan has finished, so empty cached sections show "No items".
+    @MainActor private static var hasFinishedAXScan = false
 
+    @State private var refreshID = 0
+    @State private var scanFailed = false
     @State private var axRows = Self.lastAXRows
     @State private var hasAXPermission = MenuBarItemAXDiscovery.isTrusted()
     @State private var isLoadingAXRows = false
-    @State private var hasLoadedAXRows = false
+    @State private var hasLoadedAXRows = Self.hasFinishedAXScan
 
     let screen: NSScreen
     let closePanel: () -> Void
@@ -532,9 +606,7 @@ private struct IceBarContentView: View {
             Spacer()
             if itemManager.usesAccessibilityItemActivation, hasAXPermission {
                 Button {
-                    Task {
-                        await reloadAXRows(refreshingMemory: true)
-                    }
+                    refreshID += 1
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13))
@@ -565,8 +637,8 @@ private struct IceBarContentView: View {
             // press via Accessibility instead of window snapshots + temp-show.
             // macOS 26 uses this too: moving items there is unreliable.
             axContent
-                .task {
-                    await loadAXRows()
+                .task(id: refreshID) {
+                    await reloadAXRows(refreshingMemory: refreshID > 0 || IceBarItemMemory.entries.isEmpty)
                 }
         } else if !ScreenCapture.cachedCheckPermissions() {
             message("The Ice Bar requires screen recording permissions.") {
@@ -667,9 +739,7 @@ private struct IceBarContentView: View {
                 Button("Check Again") {
                     hasAXPermission = MenuBarItemAXDiscovery.isTrusted()
                     if hasAXPermission {
-                        Task {
-                            await loadAXRows()
-                        }
+                        refreshID += 1
                     }
                 }
                 .buttonStyle(.plain)
@@ -701,6 +771,8 @@ private struct IceBarContentView: View {
             ProgressView()
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 28)
+        } else if scanFailed {
+            placeholder("Unable to read items. Try refreshing.")
         } else {
             placeholder("No items")
         }
@@ -739,16 +811,12 @@ private struct IceBarContentView: View {
         }
     }
 
-    /// Lists the remembered hidden items. The first time, when nothing is
-    /// remembered yet, reveals the sections for a moment to learn them.
-    @MainActor
-    private func loadAXRows() async {
-        await reloadAXRows(refreshingMemory: IceBarItemMemory.entries.isEmpty)
-    }
-
     @MainActor
     private func reloadAXRows(refreshingMemory: Bool) async {
-        guard !isLoadingAXRows else {
+        let panel = menuBarManager.iceBarPanel
+        let id = panel.presentationID
+        hasAXPermission = MenuBarItemAXDiscovery.isTrusted()
+        guard hasAXPermission else {
             return
         }
         isLoadingAXRows = true
@@ -757,39 +825,45 @@ private struct IceBarContentView: View {
             hasLoadedAXRows = true
         }
 
-        hasAXPermission = MenuBarItemAXDiscovery.isTrusted()
-        guard hasAXPermission else {
+        let entries: [IceBarItemMemory.Entry]
+        let found: [MenuBarItemAXDiscovery.AXMenuBarItem]
+        if refreshingMemory {
+            guard let learned = await panel.refreshItemMemory() else {
+                scanFailed = true
+                return
+            }
+            entries = learned
+            found = []
+        } else {
+            let apps = NSWorkspace.shared.runningApplications
+            found = await Task.detached(priority: .userInitiated) {
+                MenuBarItemAXDiscovery.discoverItems(in: apps)
+            }.value
+            entries = IceBarItemMemory.entries
+        }
+        guard !Task.isCancelled, id == panel.presentationID, MenuBarItemAXDiscovery.isTrusted() else {
             return
         }
+        scanFailed = false
         if refreshingMemory {
-            await menuBarManager.iceBarPanel.refreshItemMemory()
+            IceBarItemMemory.entries = entries
         }
-        await buildAXRows()
-    }
-
-    /// Builds rows from the remembered items whose apps are running, leaving
-    /// out any that are drawn in the menu bar right now (moved to Visible).
-    @MainActor
-    private func buildAXRows() async {
-        // NSWorkspace must be read on main; discovery runs in the background.
-        let apps = NSWorkspace.shared.runningApplications
-        let found = await Task.detached(priority: .userInitiated) {
-            MenuBarItemAXDiscovery.discoverItems(in: apps)
-        }.value
-
-        let running = Set(apps.compactMap(\.bundleIdentifier))
+        // During restoration the concealer may still be waiting for MenuBarAgent.
+        let fromReveal = refreshingMemory || panel.isActivatingAXItem || menuBarManager.concealer.isRestoring
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         // Concealed apps keep reporting their old frames through Accessibility.
         let concealed = menuBarManager.concealer.concealedBundleIDs
         let live = Dictionary(IceBarItemMemory.keyedItems(found), uniquingKeysWith: { first, _ in first })
 
         var icons = [String: NSImage]()
         var rows = [AXRowItem]()
-        for entry in IceBarItemMemory.entries where running.contains(entry.bundleID) {
+        for entry in entries where running.contains(entry.bundleID) {
             if (entry.sectionName == .alwaysHidden) && !showsAlwaysHidden {
                 continue
             }
             let liveItem = live[entry.key]
             if
+                !fromReveal,
                 let liveItem,
                 !concealed.contains(entry.bundleID),
                 IceBarItemMemory.isDrawnInMenuBar(liveItem.axFrame)
@@ -817,8 +891,12 @@ private struct IceBarContentView: View {
             )
         }
         axRows = rows
-        Self.lastAXRows = rows
-        Logger.iceBar.info("axScan done found=\(found.count) remembered=\(IceBarItemMemory.entries.count) rows=\(rows.count)")
+        // Cache presentation data only. Activation resolves a fresh AX node.
+        Self.lastAXRows = rows.map {
+            AXRowItem(entry: $0.entry, liveItem: nil, systemImage: $0.systemImage, appIcon: $0.appIcon)
+        }
+        Self.hasFinishedAXScan = true
+        Logger.iceBar.info("axScan done refreshed=\(refreshingMemory) remembered=\(entries.count) rows=\(rows.count)")
     }
 
     /// The panel owns the activation task after closing and releasing this view.

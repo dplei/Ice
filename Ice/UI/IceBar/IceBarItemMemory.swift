@@ -36,6 +36,16 @@ enum IceBarItemMemory {
 
     private static let defaultsKey = "IceBarRememberedItems"
 
+    /// These MenuBarAgent indicators have no app icon. The AV suffix changes
+    /// with the session, including between learning and reopening the bar.
+    private static func isSystemIndicator(bundleID: String, identifier: String?) -> Bool {
+        guard bundleID == "com.apple.MenuBarAgent", let identifier else {
+            return false
+        }
+        return identifier == "live-activity-pill-com.apple.accessibility.AXVisualSupportAgent" ||
+            identifier.hasPrefix("av-module-pill-")
+    }
+
     /// The remembered items, in menu bar order.
     static var entries: [Entry] {
         get {
@@ -45,7 +55,9 @@ enum IceBarItemMemory {
             else {
                 return []
             }
-            return entries.sorted { $0.order < $1.order }
+            return entries
+                .filter { !isSystemIndicator(bundleID: $0.bundleID, identifier: $0.identifier) }
+                .sorted { $0.order < $1.order }
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
@@ -64,7 +76,7 @@ enum IceBarItemMemory {
         }
         var counts = [String: Int]()
         return ordered.compactMap { item in
-            guard let bundleID = item.bundleID else {
+            guard let bundleID = item.bundleID, !isSystemIndicator(bundleID: bundleID, identifier: item.identifier) else {
                 return nil
             }
             let base = "\(bundleID)|\(item.identifier ?? "")"
@@ -86,35 +98,31 @@ enum IceBarItemMemory {
         }
     }
 
-    /// Learns the sections from a scan taken while they are revealed.
-    ///
-    /// - Parameters:
-    ///   - items: Every item discovered while the sections are revealed.
-    ///   - hiddenDividerX: Left edge of the settled Hidden divider.
-    ///   - alwaysHiddenDividerX: Left edge of the settled Always-Hidden divider,
-    ///     nil when that section is disabled or unreadable (its entries are kept).
+    /// Build a candidate without committing it until the originating popover
+    /// accepts it. Missing AX nodes and frames on other displays are inconclusive.
+    @MainActor
     static func learn(
         from items: [MenuBarItemAXDiscovery.AXMenuBarItem],
         hiddenDividerX: CGFloat,
-        alwaysHiddenDividerX: CGFloat?
-    ) {
-        let keyed = keyedItems(items)
-        let foundKeys = Set(keyed.map(\.key))
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-
+        alwaysHiddenDividerX: CGFloat?,
+        display: CGDirectDisplayID,
+        previouslyMissing: Set<String>
+    ) -> (entries: [Entry], missing: Set<String>) {
         var learned = entries
-        // A running app's entry in a revealed section is replaced by what the
-        // bar shows now; entries of apps that aren't running are kept for later.
-        learned.removeAll { entry in
-            foundKeys.contains(entry.key) || (
-                running.contains(entry.bundleID) &&
-                (entry.section == 1 || alwaysHiddenDividerX != nil)
-            )
-        }
+        let keyed = keyedItems(items)
+        let present = Set(keyed.map(\.key))
+        var observed = Set<String>()
         for (key, item) in keyed {
-            guard let bundleID = item.bundleID, isDrawnInMenuBar(item.axFrame), let frame = item.axFrame else {
+            guard
+                let bundleID = item.bundleID,
+                let frame = item.axFrame,
+                frame.width > 0,
+                MenuBarConcealer.menuBarDisplay(containing: frame) == display
+            else {
                 continue
             }
+            observed.insert(bundleID)
+            learned.removeAll { $0.key == key }
             let section = switch MenuBarItemAXDiscovery.classify(
                 centerX: frame.midX,
                 hiddenDividerX: hiddenDividerX,
@@ -138,7 +146,14 @@ enum IceBarItemMemory {
                 )
             )
         }
-        entries = learned
+        // Transient extras (e.g. a live activity) can vanish while their host
+        // keeps running. Require two reads of that host before removing one.
+        let missing = Set(learned.filter {
+            observed.contains($0.bundleID) && !present.contains($0.key) &&
+                ($0.section == 1 || alwaysHiddenDividerX != nil)
+        }.map(\.key))
+        learned.removeAll { missing.contains($0.key) && previouslyMissing.contains($0.key) }
+        return (learned.sorted { $0.order < $1.order }, missing)
     }
 
     /// The live item matching an entry, if it is in the given scan.
