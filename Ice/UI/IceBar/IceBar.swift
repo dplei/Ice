@@ -494,6 +494,17 @@ private final class IceBarHostingView: NSHostingView<AnyView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
     }
+
+    // A click can activate Ice even though the anchor is nonactivating.
+    // Keep the popover from bringing Settings forward when it closes.
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool {
+        return true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        NSApp.preventWindowOrdering()
+        super.mouseDown(with: event)
+    }
 }
 
 // MARK: - IceBarFlowLayout

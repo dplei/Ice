@@ -11,6 +11,7 @@ func extract(_ source: String, _ start: String, _ end: String) -> String {
     return String(source[a.lowerBound..<b.lowerBound])
 }
 let filter = extract(bar, "        for entry in entries where", "            // Same icon selection")
+let mouseHandling = extract(bar, "    override func acceptsFirstMouse", "\n}")
 let memory = try String(contentsOfFile: "Ice/UI/IceBar/IceBarItemMemory.swift", encoding: .utf8)
 let discovery = try String(contentsOfFile: "Ice/MenuBar/MenuBarItems/MenuBarItemAXDiscovery.swift", encoding: .utf8)
 let memoryMethods = extract(memory, "    private static let defaultsKey", "    /// Whether a frame")
@@ -134,6 +135,25 @@ func check(_ name: String, _ ok: Bool) {
     print(ok ? "PASS" : "FAIL", name)
     if !ok { failures += 1 }
 }
+// Record the AppKit calls without activating a real window.
+struct NSEvent {}
+enum NSApp {
+    static var actions = [String]()
+    static func preventWindowOrdering() { actions.append("prevent ordering") }
+}
+class HostingView {
+    func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+    func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { false }
+    func mouseDown(with event: NSEvent) { NSApp.actions.append("deliver click") }
+}
+final class IceBarHost: HostingView {
+    // MOUSE_HANDLING
+}
+let iceBar = IceBarHost()
+let click = NSEvent()
+check("Ice Bar defers window ordering on mouse down", iceBar.shouldDelayWindowOrdering(for: click))
+if iceBar.acceptsFirstMouse(for: click) { iceBar.mouseDown(with: click) }
+check("Ice Bar prevents ordering before forwarding the first click once", NSApp.actions == ["prevent ordering", "deliver click"])
 check("fresh rows before rehide", rows(fromReveal: true, restored: false) == 9)
 check("fresh rows after rehide", rows(fromReveal: true, restored: true) == 9)
 check("disabled section and exited app", rows(fromReveal: true, restored: false, showsAlwaysHidden: false, exited: ["1"]) == 7)
@@ -203,6 +223,7 @@ let pipe = Pipe()
 runner.standardInput = pipe
 try runner.run()
 let program = fixture.replacingOccurrences(of: "// FILTER", with: filter)
+    .replacingOccurrences(of: "// MOUSE_HANDLING", with: mouseHandling)
     .replacingOccurrences(of: "// LEARN", with: memoryMethods)
     .replacingOccurrences(of: "// CLASSIFY", with: classification)
     .replacingOccurrences(of: "// TAP_SELECTION", with: tapSelection)
