@@ -46,3 +46,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check Ice Bar refresh and system clicks
         run: swift script/tests/ax-row-filter.swift
+      - name: Check Ice Bar Dock badges
+        run: swift script/tests/ice-bar-badges.swift
+      - name: Check Ice Bar icon crops
+        run: swift script/tests/ice-bar-icons.swift

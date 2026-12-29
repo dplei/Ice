@@ -192,9 +192,11 @@ final class IceBarPanel: NSPanel {
         return task
     }
 
+    typealias RevealedItems = (entries: [IceBarItemMemory.Entry], icons: [String: NSImage])
+
     /// Classify the revealed scan once. Frames from this scan are not evidence of visibility.
     @MainActor
-    private func learnRevealedItems() async throws -> [IceBarItemMemory.Entry]? {
+    private func learnRevealedItems() async throws -> RevealedItems? {
         let alwaysHiddenEnabled = appState?.menuBarManager.section(withName: .alwaysHidden)?.isEnabled == true
         var previouslyMissing = Set<String>()
         var found = [MenuBarItemAXDiscovery.AXMenuBarItem]()
@@ -229,8 +231,10 @@ final class IceBarPanel: NSPanel {
                     continue
                 }
                 let entries = scanResult.entries
-                Logger.iceBar.info("learned items attempt=\(attempt) found=\(found.count) remembered=\(entries.count)")
-                return entries
+                let icons = await IceBarIcon.capture(items: found, entries: entries, display: display)
+                try Task.checkCancellation()
+                Logger.iceBar.info("learned items attempt=\(attempt) found=\(found.count) remembered=\(entries.count) captured=\(icons.count)")
+                return (entries, icons)
             }
             try await Task.sleep(for: .milliseconds(150))
         }
@@ -268,9 +272,9 @@ final class IceBarPanel: NSPanel {
     }
 
     /// Briefly reveals the hidden sections to learn which items they hold.
-    func refreshItemMemory() async -> [IceBarItemMemory.Entry]? {
+    func refreshItemMemory() async -> RevealedItems? {
         let id = presentationID
-        var result: [IceBarItemMemory.Entry]?
+        var result: RevealedItems?
         let task = runRevealed(supersede: false) { [weak self] in
             guard let self, presentationID == id, let manager = appState?.menuBarManager else {
                 return
@@ -552,6 +556,7 @@ private struct IceBarFlowLayout: Layout {
 private struct IceBarCell<Content: View>: View {
     @State private var isHovering = false
 
+    let badge: DockBadge?
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -562,8 +567,33 @@ private struct IceBarCell<Content: View>: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.primary.opacity(isHovering ? 0.12 : 0))
             }
+            .overlay(alignment: .topTrailing) {
+                if let badge {
+                    badgeView(badge)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
             .onHover { isHovering = $0 }
+    }
+
+    @ViewBuilder
+    private func badgeView(_ badge: DockBadge) -> some View {
+        switch badge {
+        case .dot:
+            Circle()
+                .fill(.red)
+                .frame(width: 8, height: 8)
+                .accessibilityLabel("Notification")
+        case .count(let count):
+            Text(verbatim: count)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 3)
+                .frame(minWidth: 13, minHeight: 13)
+                .fixedSize()
+                .background(.red, in: Capsule())
+        }
     }
 }
 
@@ -577,10 +607,12 @@ private struct IceBarContentView: View {
     /// The panel builds a new view each time it opens. Rows from the last scan
     /// are shown at once while a fresh scan runs, instead of a spinner.
     @MainActor private static var lastAXRows = [AXRowItem]()
+    @MainActor private static var capturedIcons = [String: NSImage]()
     /// Whether a scan has finished, so empty cached sections show "No items".
     @MainActor private static var hasFinishedAXScan = false
 
     @State private var refreshID = 0
+    @State private var dockBadges = [String: DockBadge]()
     @State private var scanFailed = false
     @State private var axRows = Self.lastAXRows
     @State private var hasAXPermission = MenuBarItemAXDiscovery.isTrusted()
@@ -606,6 +638,19 @@ private struct IceBarContentView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onFrameChange { frame in
             sizeDidChange(frame.size)
+        }
+        .task {
+            let reader = DockBadgeReader()
+            while !Task.isCancelled {
+                let badges = await reader.read()
+                guard !Task.isCancelled else {
+                    return
+                }
+                if badges != dockBadges {
+                    dockBadges = badges
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 
@@ -636,6 +681,7 @@ private struct IceBarContentView: View {
                     .font(.system(size: 14))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .foregroundStyle(.secondary)
             .help("Open Menu Bar Layout settings")
         }
@@ -644,12 +690,13 @@ private struct IceBarContentView: View {
     @ViewBuilder
     private var content: some View {
         if itemManager.usesAccessibilityItemActivation {
-            // macOS 27+: CGS no longer has per-item windows — show the app icon and
-            // press via Accessibility instead of window snapshots + temp-show.
+            // macOS 27+ has no per-item windows. Capture once during learning,
+            // then reuse the images without revealing items on every open.
             // macOS 26 uses this too: moving items there is unreliable.
             axContent
                 .task(id: refreshID) {
-                    await reloadAXRows(refreshingMemory: refreshID > 0 || IceBarItemMemory.entries.isEmpty)
+                    let firstCapture = !Self.hasFinishedAXScan && ScreenCapture.cachedCheckPermissions()
+                    await reloadAXRows(refreshingMemory: refreshID > 0 || IceBarItemMemory.entries.isEmpty || firstCapture)
                 }
         } else if !ScreenCapture.cachedCheckPermissions() {
             message("The Ice Bar requires screen recording permissions.") {
@@ -708,7 +755,7 @@ private struct IceBarContentView: View {
         } else {
             IceBarFlowLayout {
                 ForEach(items, id: \.windowID) { item in
-                    IceBarCell {
+                    IceBarCell(badge: dockBadges[item.info.namespace.rawValue]) {
                         IceBarItemView(item: item, closePanel: closePanel)
                     }
                 }
@@ -724,6 +771,7 @@ private struct IceBarContentView: View {
         let entry: IceBarItemMemory.Entry
         /// The item's Accessibility node, when it currently has one.
         let liveItem: MenuBarItemAXDiscovery.AXMenuBarItem?
+        let nativeIcon: NSImage?
         let systemImage: String?
         let appIcon: NSImage?
 
@@ -794,8 +842,15 @@ private struct IceBarContentView: View {
         Button {
             press(row)
         } label: {
-            IceBarCell {
-                if let systemName = row.systemImage {
+            IceBarCell(badge: dockBadges[row.entry.bundleID]) {
+                // Wide snapshots can include a stale count beside the glyph.
+                if let icon = row.nativeIcon, icon.size.width <= 24 || dockBadges[row.entry.bundleID] == nil {
+                    Image(nsImage: icon)
+                        .renderingMode(icon.isTemplate ? .template : .original)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: min(icon.size.width, 96), height: min(icon.size.height, 22))
+                } else if let systemName = row.systemImage {
                     Image(systemName: systemName)
                         .font(.system(size: 16))
                 } else if let icon = row.appIcon {
@@ -838,12 +893,18 @@ private struct IceBarContentView: View {
 
         let entries: [IceBarItemMemory.Entry]
         let found: [MenuBarItemAXDiscovery.AXMenuBarItem]
+        var captures = [String: NSImage]()
         if refreshingMemory {
             guard let learned = await panel.refreshItemMemory() else {
+                if !Task.isCancelled, id == panel.presentationID, axRows.isEmpty, !IceBarItemMemory.entries.isEmpty {
+                    await reloadAXRows(refreshingMemory: false)
+                    return
+                }
                 scanFailed = true
                 return
             }
-            entries = learned
+            entries = learned.entries
+            captures = learned.icons
             found = []
         } else {
             let apps = NSWorkspace.shared.runningApplications
@@ -858,6 +919,9 @@ private struct IceBarContentView: View {
         scanFailed = false
         if refreshingMemory {
             IceBarItemMemory.entries = entries
+            let keys = Set(entries.map(\.key))
+            Self.capturedIcons = Self.capturedIcons.filter { keys.contains($0.key) }
+            Self.capturedIcons.merge(captures) { _, new in new }
         }
         // During restoration the concealer may still be waiting for MenuBarAgent.
         let fromReveal = refreshingMemory || panel.isActivatingAXItem || menuBarManager.concealer.isRestoring
@@ -884,11 +948,13 @@ private struct IceBarContentView: View {
             // Same icon selection as Menu Bar Layout: familiar system extras
             // use SF Symbols (a PID-based icon would yield the generic MenuBarAgent icon).
             let systemImage = MenuBarItemAXDiscovery.systemImageName(forIdentifier: entry.identifier)
+            let app = NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleID).first
+            let nativeIcon = Self.capturedIcons[entry.key] ?? app.flatMap(IceBarIcon.bundled)
             if systemImage == nil, icons[entry.bundleID] == nil {
                 if entry.bundleID == "com.apple.TextInputMenuAgent" {
                     icons[entry.bundleID] = MenuBarItemAXDiscovery.inputSourceIcon()
                 } else {
-                    icons[entry.bundleID] = NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleID).first?.icon
+                    icons[entry.bundleID] = app?.icon
                         ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.bundleID).map { NSWorkspace.shared.icon(forFile: $0.path) }
                 }
             }
@@ -896,6 +962,7 @@ private struct IceBarContentView: View {
                 AXRowItem(
                     entry: entry,
                     liveItem: liveItem,
+                    nativeIcon: nativeIcon,
                     systemImage: systemImage,
                     appIcon: icons[entry.bundleID]
                 )
@@ -904,7 +971,7 @@ private struct IceBarContentView: View {
         axRows = rows
         // Cache presentation data only. Activation resolves a fresh AX node.
         Self.lastAXRows = rows.map {
-            AXRowItem(entry: $0.entry, liveItem: nil, systemImage: $0.systemImage, appIcon: $0.appIcon)
+            AXRowItem(entry: $0.entry, liveItem: nil, nativeIcon: $0.nativeIcon, systemImage: $0.systemImage, appIcon: $0.appIcon)
         }
         Self.hasFinishedAXScan = true
         Logger.iceBar.info("axScan done refreshed=\(refreshingMemory) remembered=\(entries.count) rows=\(rows.count)")
