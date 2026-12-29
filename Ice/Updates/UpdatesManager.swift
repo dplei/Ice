@@ -18,37 +18,45 @@ final class UpdatesManager: NSObject, ObservableObject {
     /// The shared app state.
     private(set) weak var appState: AppState?
 
-    /// The underlying updater controller.
-    private(set) lazy var updaterController = SPUStandardUpdaterController(
-        startingUpdater: true,
-        updaterDelegate: self,
-        userDriverDelegate: self
-    )
+    private let updateFeed = UpdateSource.feed(in: Bundle.main.infoDictionary)
+
+    var isConfigured: Bool { updateFeed != nil }
+
+    private lazy var updaterController: SPUStandardUpdaterController? = {
+        guard isConfigured else {
+            return nil
+        }
+        return SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: self,
+            userDriverDelegate: self
+        )
+    }()
 
     /// The underlying updater.
-    var updater: SPUUpdater {
-        updaterController.updater
+    private var updater: SPUUpdater? {
+        updaterController?.updater
     }
 
     /// A Boolean value that indicates whether to automatically check for updates.
     var automaticallyChecksForUpdates: Bool {
         get {
-            updater.automaticallyChecksForUpdates
+            updater?.automaticallyChecksForUpdates ?? false
         }
         set {
             objectWillChange.send()
-            updater.automaticallyChecksForUpdates = newValue
+            updater?.automaticallyChecksForUpdates = newValue
         }
     }
 
     /// A Boolean value that indicates whether to automatically download updates.
     var automaticallyDownloadsUpdates: Bool {
         get {
-            updater.automaticallyDownloadsUpdates
+            updater?.automaticallyDownloadsUpdates ?? false
         }
         set {
             objectWillChange.send()
-            updater.automaticallyDownloadsUpdates = newValue
+            updater?.automaticallyDownloadsUpdates = newValue
         }
     }
 
@@ -60,12 +68,9 @@ final class UpdatesManager: NSObject, ObservableObject {
 
     /// Sets up the manager.
     func performSetup() {
-        _ = updaterController
-        configureCancellables()
-    }
-
-    /// Configures the internal observers for the manager.
-    private func configureCancellables() {
+        guard let updater else {
+            return
+        }
         updater.publisher(for: \.canCheckForUpdates)
             .assign(to: &$canCheckForUpdates)
         updater.publisher(for: \.lastUpdateCheckDate)
@@ -74,25 +79,23 @@ final class UpdatesManager: NSObject, ObservableObject {
 
     /// Checks for app updates.
     @objc func checkForUpdates() {
-        #if DEBUG
-        // Checking for updates hangs in debug mode.
-        let alert = NSAlert()
-        alert.messageText = "Checking for updates is not supported in debug mode."
-        alert.runModal()
-        #else
-        guard let appState else {
+        guard let appState, let updater, updater.canCheckForUpdates else {
             return
         }
         // Activate the app in case an alert needs to be displayed.
         appState.activate(withPolicy: .regular)
         appState.openSettingsWindow()
         updater.checkForUpdates()
-        #endif
     }
 }
 
 // MARK: UpdatesManager: SPUUpdaterDelegate
 extension UpdatesManager: SPUUpdaterDelegate {
+    // Older builds share our bundle ID. Ignore any feed URL saved in their user defaults.
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        updateFeed
+    }
+
     /// Never show Sparkle's "check for updates automatically?" permission prompt.
     ///
     /// Ice runs as a background app (LSUIElement), so it is not active when

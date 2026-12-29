@@ -21,7 +21,7 @@ NAME="Ice Release"
 OUT_DIR="${ICE_SIGNING_DIR:-$HOME/.ice-signing}"
 P12="$OUT_DIR/ice-release.p12"
 PASS_FILE="$OUT_DIR/ice-release.password"
-REPO="cavaldos/Ice"
+REPO="dplei/Ice"
 # The system LibreSSL writes PKCS#12 files that `security import` accepts;
 # Homebrew OpenSSL 3 defaults to algorithms macOS cannot read.
 OPENSSL=/usr/bin/openssl

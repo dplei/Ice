@@ -44,6 +44,8 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - name: Check update configuration
+        run: swift script/tests/update-source.swift
       - name: Check Ice Bar refresh and system clicks
         run: swift script/tests/ax-row-filter.swift
       - name: Check Ice Bar Dock badges

@@ -17,6 +17,18 @@ Local dev and release helpers. Run from the repository root.
 
 Install SwiftLint first if needed: `brew install swiftlint`.
 
+## Render the README animation
+
+On macOS with Xcode and FFmpeg, run this from the repository root. The Swift script draws a six-second loop in memory using the Ice assets, system symbols and sample badges. It does not launch Ice or read the screen.
+
+```bash
+set -o pipefail
+swift script/render-ice-bar.swift | ffmpeg -y \
+  -f rawvideo -pix_fmt rgba -s 1200x440 -r 20 -i - \
+  -filter_complex 'split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle' \
+  -loop 0 Resources/vid/ice-bar.gif
+```
+
 ## Ice Bar regression checks
 
 ```bash
@@ -60,54 +72,48 @@ item-list fallback reads only icons drawn on the measured display.
 
 Ad-hoc signed builds are pinned to a `cdhash` that changes with every build, so the grant recorded for the previous binary stops matching — System Settings shows the toggle on while the app is denied. Releases are signed with the stable `Ice Release` certificate instead, so this is only needed when switching from an ad-hoc build. See [Permissions](../README.md#permissions).
 
-## Release signing certificate (one time)
+## Signing and updates
+
+The release workflow uses two independent signing identities. The self-signed **Ice Release** certificate signs the app. A dedicated **Sparkle Ed25519 key** signs both the update feed and the ZIP. Keep both backed up securely. Changing the certificate can reset privacy grants. Losing the Sparkle key can require a manual reinstall.
+
+### One-time setup for dplei/Ice
+
+Use the existing certificate if available. Only run `./script/create-release-cert.sh --import` for a new identity. It creates the certificate and password in `~/.ice-signing` and imports the identity into the login keychain.
+
+Use the Sparkle tools from the resolved Xcode package (`SourcePackages/artifacts/sparkle/Sparkle/bin`). Generate a dedicated key once and keep the same account for future releases. The following commands create or reuse the key in the login keychain, export a backup and configure the GitHub Actions repository variable and secrets.
 
 ```bash
-./script/create-release-cert.sh --import   # writes ~/.ice-signing/ice-release.p12 + password
-base64 -i ~/.ice-signing/ice-release.p12 | gh secret set MACOS_CERT_P12 -R cavaldos/Ice
-gh secret set MACOS_CERT_PASSWORD -R cavaldos/Ice < ~/.ice-signing/ice-release.password
+set -euo pipefail
+umask 077
+account=dplei.Ice
+repo=dplei/Ice
+keys="$HOME/.ice-signing"
+test ! -e "$keys/sparkle.key"
+generate_keys --account "$account"
+generate_keys --account "$account" -x "$keys/sparkle.key"
+gh variable set SPARKLE_PUBLIC_ED_KEY -R "$repo" --body "$(generate_keys --account "$account" -p)"
+gh secret set SPARKLE_PRIVATE_KEY -R "$repo" < "$keys/sparkle.key"
+base64 -i "$keys/ice-release.p12" | gh secret set MACOS_CERT_P12 -R "$repo"
+gh secret set MACOS_CERT_PASSWORD -R "$repo" < "$keys/ice-release.password"
 ```
 
-`release.yml` refuses to publish without these secrets. Back up `~/.ice-signing` — a new certificate makes every user re-grant permissions once.
+### Test before publishing
 
-## Every release (2 commands)
-
-Automated releases so users get Sparkle update notifications — no manual version edits.
+Run `swift script/tests/update-source.swift` for the Debug and Release configuration checks. Debug builds and builds without a public key leave Sparkle off. For a local release rehearsal from a full checkout, use the public key when building and supply the private key only to the packaging step.
 
 ```bash
-# 1. Commit your code, then create + push the tag (lints/builds first, version comes from the tag name)
-./script/release.sh vX.Y.Z
-
-# 2. CI builds the release and publishes the appcast (job `update-appcast`).
-#    Only if that job fails or the secrets are missing, publish it by hand:
-./script/update-appcast.sh vX.Y.Z
+SPARKLE_PUBLIC_ED_KEY="$(generate_keys --account dplei.Ice -p)" ./script/build.sh vX.Y.Z
+# Use the path printed after "Found app" by build.sh.
+SPARKLE_PRIVATE_KEY="$(cat "$HOME/.ice-signing/sparkle.key")" \
+  ./script/update-appcast.sh vX.Y.Z /path/to/Ice.app release
 ```
 
-The `update-appcast` CI job needs three repo secrets: `SPARKLE_PRIVATE_KEY` (contents of
-`~/.sparkle/sparkle-priv.pem`), `MACOS_APP_RELEASES_DEPLOY_KEY` (private half of a write deploy key on `cavaldos/macos-app-releases`)
-and `ICE_RELEASES_DEPLOY_KEY` (same for `cavaldos/ice-releases`).
+The packaging script verifies the app signature, generates a signed feed for this tag and verifies both signatures before writing `Ice.zip` and `appcast.xml`. It does not publish anything.
 
-The feed lives in `ice/appcast.xml` of `cavaldos/macos-app-releases`, shared with other apps. Ice v0.11.35 and older
-still read `cavaldos/ice-releases`, so the script mirrors the appcast there. Once most users are on a newer
-version, set `LEGACY_REPO=""` in `update-appcast.sh`, drop `ICE_RELEASES_DEPLOY_KEY` from CI, and delete that repo.
+### Publish a stable release
 
-After step 2, open `https://cavaldos.github.io/macos-app-releases/ice/appcast.xml` — if the new tag is listed, you're done.
+Commit the release changes, then run `./script/release.sh vX.Y.Z` to check, tag and push. Use a new, higher version on a descendant of the last release. CI and local tagged builds use 1117 plus the commit count for Sparkle’s build number.
 
-## Tag rules
+The Release workflow publishes both assets in the same GitHub Release. The [stable feed](https://github.com/dplei/Ice/releases/latest/download/appcast.xml) points to the latest release, and each enclosure points to its own tag. The feed is available after the first release. Keep both assets on every stable release.
 
-* Format `vX.Y.Z` (e.g. `v0.11.14`) and **greater** than the version users have — Sparkle ignores older builds.
-* Never re-tag an old number. No need to touch the version in Xcode — CI injects `MARKETING_VERSION` from the tag name.
-* `release.sh` refuses a dirty tree — commit + push first.
-
-## What `update-appcast.sh` needs
-
-* `gh` logged in (`gh auth login`) and the `generate_appcast` tool (from the Sparkle 2.x dist).
-* The private key matching `SUPublicEDKey` in `Ice/Info.plist`: uses the Keychain key by default;
-  pass `--key ~/.sparkle/sparkle-priv.pem` (or export `SPARKLE_PRIVATE_KEY`) if the key lives in a file.
-* Push access to `cavaldos/macos-app-releases` and `cavaldos/ice-releases` (both serve GitHub Pages).
-
-## No update showing? Check
-
-1. Is the new tag in `appcast.xml` (link above)?
-2. Does the user's app have **Automatically check for updates** on (default for fresh installs: on)?
-3. Was the installed app signed with the same key — builds signed with the old upstream key need one manual download.
+For a live check, open the previous signed release and choose **Ice Settings → About → Check for Updates**. A build that still points at the upstream feed requires a one-time manual installation of this fork.

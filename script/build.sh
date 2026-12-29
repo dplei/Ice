@@ -38,12 +38,15 @@ if [ $# -ge 1 ]; then
         echo -e "${RED}Version '$1' must look like vX.Y.Z (e.g. ./script/build.sh v0.11.15)${NC}"
         exit 1
     fi
-    # Mirror CI (1117 + run number); locally there is no run number,
-    # so use the commit count to keep the build number increasing.
+    # Use the same build number as the release workflow
+    # so a tagged build does not reinstall its own version.
     BUILD_NUMBER=$((1117 + $(git rev-list --count HEAD)))
     echo -e "${YELLOW}Version override: $VERSION ($BUILD_NUMBER)${NC}"
     echo ""
     VERSION_ARGS=(MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER")
+fi
+if [ -n "${SPARKLE_PUBLIC_ED_KEY:-}" ]; then
+    VERSION_ARGS+=(SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY")
 fi
 
 echo -e "${YELLOW}========================================${NC}"

@@ -27,7 +27,7 @@ struct AboutSettingsPane: View {
     }
 
     private var donateURL: URL {
-        URL(string: "https://ko-fi.com/calvados") ?? URL(fileURLWithPath: "/")
+        URL(string: "https://suibianwanwan.fun/donate") ?? URL(fileURLWithPath: "/")
     }
 
     private var lastUpdateCheckString: String {
@@ -95,10 +95,15 @@ struct AboutSettingsPane: View {
     @ViewBuilder
     private var updatesSection: some View {
         IceSection(options: .plain) {
-            automaticallyCheckForUpdates
-            automaticallyDownloadUpdates
-            if updatesManager.canCheckForUpdates {
-                checkForUpdates
+            if updatesManager.isConfigured {
+                automaticallyCheckForUpdates
+                automaticallyDownloadUpdates
+                if updatesManager.canCheckForUpdates {
+                    checkForUpdates
+                }
+            } else {
+                Text("Updates are unavailable in this build.")
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: 600)

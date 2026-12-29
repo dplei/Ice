@@ -1,7 +1,6 @@
 #!/bin/bash
-# Step 1: tag + push to trigger CI (CI builds Ice.zip on the GitHub Release).
+# Tag and push to publish Ice.zip and its signed appcast together.
 # Usage: ./script/release.sh vX.Y.Z   (e.g. ./script/release.sh v0.11.13)
-# Next:  wait for CI green, then ./script/update-appcast.sh vX.Y.Z
 set -e
 cd "$(dirname "$0")/.."
 
@@ -23,4 +22,4 @@ fi
 
 git tag "$TAG"
 git push origin "$TAG"
-echo "pushed $TAG — watch CI, then run: ./script/update-appcast.sh $TAG"
+echo "pushed $TAG — check the Release workflow for Ice.zip and appcast.xml"

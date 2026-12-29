@@ -3,9 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>SUFeedURL</key>
-	<string>https://cavaldos.github.io/macos-app-releases/ice/appcast.xml</string>
+	<string>https://github.com/dplei/Ice/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>5giXQMfuJxsXCpuCn1XxL2IFkBoSiNMiP4rNwAanT7A=</string>
+	<string>$(SPARKLE_PUBLIC_ED_KEY)</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 </dict>
